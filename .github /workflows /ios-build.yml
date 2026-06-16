@@ -1,0 +1,200 @@
+name: iOS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 1: Simulator build (always runs — fast sanity check, no secrets needed)
+  # ─────────────────────────────────────────────────────────────────────────────
+  simulator:
+    name: Build – Simulator (unsigned)
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Show macOS / Xcode info
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install JS dependencies
+        run: npm install
+
+      - name: Capacitor sync
+        run: |
+          n=0
+          until [ $n -ge 5 ]; do
+            npx cap sync ios && exit 0
+            n=$((n+1)); echo "cap sync failed (attempt $n) — retrying in 20s..."; sleep 20
+          done
+          echo "cap sync failed after retries"; exit 1
+
+      - name: Restore custom plugins in pbxproj after cap sync
+        run: |
+          # cap sync rewrites project.pbxproj and strips manually-added Swift files
+          # (CameraOvalPlugin, ScreenshotPlugin) that are not npm Capacitor plugins.
+          # This step re-injects them so they compile into the final .ipa.
+          python3 ios/App/scripts/restore_plugins_pbxproj.py
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.2"
+          bundler-cache: false
+
+      - name: Install CocoaPods
+        run: gem install cocoapods -v 1.16.2 --no-document
+
+      - name: Pod install
+        working-directory: ios/App
+        run: |
+          n=0
+          until [ $n -ge 5 ]; do
+            pod install --repo-update && exit 0
+            n=$((n+1)); echo "pod install failed (attempt $n) — retrying in 20s..."; sleep 20
+          done
+          echo "pod install failed after retries"; exit 1
+
+      - name: Show installed RC pod version
+        working-directory: ios/App
+        run: grep -A1 "RevenuecatPurchasesCapacitor" Podfile.lock | head -4
+
+      - name: Build (simulator, unsigned)
+        working-directory: ios/App
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build | xcpretty || true
+
+      - name: Verify .app exists
+        working-directory: ios/App
+        run: test -d build/Build/Products/Debug-iphonesimulator/App.app
+
+      - name: Upload simulator artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FaceMaxAI-simulator-${{ github.sha }}
+          path: ios/App/build/Build/Products/Debug-iphonesimulator/App.app
+          if-no-files-found: error
+          retention-days: 7
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 2: App Store build — signed .ipa → uploaded to TestFlight
+  #
+  # Required GitHub Secrets:
+  #   APPLE_TEAM_ID                      — e.g. "ABC123DEF4"
+  #   APP_STORE_CONNECT_KEY_ID           — e.g. "ABCD123456"
+  #   APP_STORE_CONNECT_ISSUER_ID        — UUID from App Store Connect
+  #   APP_STORE_CONNECT_API_KEY_CONTENT  — RAW .p8 key content (NOT base64!)
+  #                                        Copy everything from the .p8 file
+  #                                        including -----BEGIN/END----- lines
+  #   MATCH_GIT_BASIC_AUTHORIZATION      — base64("github_username:personal_access_token")
+  #   MATCH_PASSWORD                     — password used to encrypt match certs
+  # ─────────────────────────────────────────────────────────────────────────────
+  appstore:
+    name: Build – App Store .ipa + TestFlight upload
+    runs-on: macos-26
+    timeout-minutes: 90
+    if: github.ref == 'refs/heads/main'
+    needs: simulator
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install JS dependencies
+        run: npm install
+
+      - name: Capacitor sync
+        run: |
+          n=0
+          until [ $n -ge 5 ]; do
+            npx cap sync ios && exit 0
+            n=$((n+1)); echo "cap sync failed (attempt $n) — retrying in 20s..."; sleep 20
+          done
+          echo "cap sync failed after retries"; exit 1
+
+      - name: Restore custom plugins in pbxproj after cap sync
+        run: |
+          # cap sync rewrites project.pbxproj and strips manually-added Swift files
+          # (CameraOvalPlugin, ScreenshotPlugin) that are not npm Capacitor plugins.
+          # This step re-injects them so they compile into the final .ipa.
+          python3 ios/App/scripts/restore_plugins_pbxproj.py
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.2"
+          bundler-cache: false
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: ios/App/Pods
+          key: pods-${{ hashFiles('ios/App/Podfile.lock', 'package.json') }}
+          restore-keys: pods-
+
+      - name: Install CocoaPods
+        run: gem install cocoapods -v 1.16.2 --no-document
+
+      - name: Pod install
+        working-directory: ios/App
+        run: |
+          n=0
+          until [ $n -ge 5 ]; do
+            pod install && exit 0
+            n=$((n+1)); echo "pod install failed (attempt $n) — retrying in 20s..."; sleep 20
+          done
+          echo "pod install failed after retries"; exit 1
+
+      - name: Show installed RC pod version
+        working-directory: ios/App
+        run: grep -A1 "RevenuecatPurchasesCapacitor" Podfile.lock | head -4
+
+      - name: Upload Podfile.lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: Podfile.lock
+          path: ios/App/Podfile.lock
+          retention-days: 7
+
+      - name: Install Fastlane via Bundler
+        working-directory: ios/App
+        run: bundle install
+
+      # ── Fastlane beta lane (match + build + upload) ──────────────────────────
+
+      - name: Run Fastlane beta
+        working-directory: ios/App
+        env:
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_CONTENT: ${{ secrets.APP_STORE_CONNECT_API_KEY_CONTENT }}
+        run: |
+          bundle exec fastlane beta
