@@ -1,0 +1,80 @@
+default_platform(:ios)
+
+platform :ios do
+
+  desc "Build and upload to TestFlight"
+  lane :beta do
+
+    # On CI, create a temporary keychain with the right partition list so that
+    # codesign (incl. the Pods "Embed Pods Frameworks" phase) never blocks on a
+    # keychain-access prompt. Without this the archive hangs at codesign.
+    setup_ci
+
+    # APP_STORE_CONNECT_API_KEY_CONTENT must be the RAW .p8 file content
+    # (including -----BEGIN PRIVATE KEY----- lines), NOT base64-encoded.
+    api_key = app_store_connect_api_key(
+      key_id: ENV["APP_STORE_CONNECT_KEY_ID"],
+      issuer_id: ENV["APP_STORE_CONNECT_ISSUER_ID"],
+      key_content: ENV["APP_STORE_CONNECT_API_KEY_CONTENT"],
+      is_key_content_base64: false,
+      in_house: false,
+    )
+
+    match(
+      type: "appstore",
+      app_identifier: "ai.facemax.app",
+      readonly: false,
+      force: true,           # Force regenerate profile so it picks up the new
+                             # com.apple.developer.in-app-payments entitlement
+                             # that was added to App.entitlements. Without this
+                             # match re-uses the cached profile which lacks IAP.
+      git_url: "https://github.com/gooy79890-hash/facemax-ai-cert",
+      git_basic_authorization: ENV["MATCH_GIT_BASIC_AUTHORIZATION"],
+      api_key: api_key,
+    )
+
+    # match installs the profile under its actual portal name (which may carry a
+    # timestamp suffix). Point the project's manual signing at exactly that name
+    # so the archive step can resolve it regardless of the hard-coded value.
+    update_code_signing_settings(
+      use_automatic_signing: false,
+      path: "App.xcodeproj",
+      team_id: ENV["APPLE_TEAM_ID"],
+      bundle_identifier: "ai.facemax.app",
+      code_sign_identity: "Apple Distribution",
+      profile_name: ENV["sigh_ai.facemax.app_appstore_profile-name"],
+      targets: ["App"],
+    )
+
+    latest_build = latest_testflight_build_number(
+      app_identifier: "ai.facemax.app",
+      api_key: api_key,
+      initial_build_number: 0,
+    )
+
+    increment_build_number(
+      build_number: latest_build + 1,
+      xcodeproj: "App.xcodeproj",
+    )
+
+    build_app(
+      workspace: "App.xcworkspace",
+      scheme: "App",
+      configuration: "Release",
+      export_method: "app-store",
+      output_directory: "./build",
+      output_name: "FaceMax.ipa",
+      clean: true,
+      xcargs: "DEVELOPMENT_TEAM=#{ENV['APPLE_TEAM_ID']} CODE_SIGN_STYLE=Manual",
+    )
+
+    upload_to_testflight(
+      api_key: api_key,
+      ipa: "./build/FaceMax.ipa",
+      skip_waiting_for_build_processing: true,
+    )
+
+    UI.success "✅ Успешно загружено в TestFlight!"
+  end
+
+end
